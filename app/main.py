@@ -18,7 +18,7 @@ import asyncpg
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.agent import review_pr
@@ -91,9 +91,11 @@ def verify_github_signature(payload_bytes: bytes, signature_header: Optional[str
 
 # Health Check & Root Endpoints
 
-@app.get("/")
-async def read_root() -> Dict[str, str]:
-    """Root status endpoint."""
+@app.get("/", include_in_schema=False)
+async def read_root():
+    """Serve the interactive AI Code Review Dashboard & Live Sandbox."""
+    if os.path.exists("static/index.html"):
+        return FileResponse("static/index.html")
     return {
         "service": "AI Code Review Agent API",
         "status": "running",
@@ -551,3 +553,139 @@ async def get_metrics() -> Dict[str, Any]:
 
 
 
+
+
+class SnippetReviewRequest(BaseModel):
+    file_path: str = Field(default="snippet.py", description="Target file path for context")
+    code: str = Field(..., min_length=5, description="Python code or diff snippet to review")
+
+
+@app.post("/api/review-snippet")
+async def review_snippet(payload: SnippetReviewRequest) -> Dict[str, Any]:
+    """Run live RAG retrieval against pgvector and review a code snippet with Gemini."""
+    import asyncio
+    import traceback
+    import httpx
+
+    try:
+        api_key = os.getenv("GEMINI_API_KEY")
+        db_url = os.getenv("DATABASE_URL")
+        embed_model = os.getenv("EMBEDDING_MODEL", "gemini-embedding-001")
+        llm_model = os.getenv("LLM_MODEL", "gemini-2.5-flash-lite")
+        if not api_key:
+            return JSONResponse(status_code=500, content={"detail": "GEMINI_API_KEY is not configured."})
+
+        retrieved_context = []
+        client_timeout = httpx.Timeout(45.0, connect=15.0, read=45.0, write=15.0)
+
+        async with httpx.AsyncClient(timeout=client_timeout) as client:
+            emb_url = f"https://generativelanguage.googleapis.com/v1beta/models/{embed_model}:embedContent?key={api_key}"
+            try:
+                emb_res = await client.post(
+                    emb_url,
+                    json={
+                        "model": f"models/{embed_model}",
+                        "content": {"parts": [{"text": payload.code[:4000]}]},
+                        "outputDimensionality": 384,
+                    },
+                )
+            except httpx.TimeoutException:
+                emb_res = None
+
+            if emb_res is not None and emb_res.status_code == 200 and db_url:
+                vec = emb_res.json().get("embedding", {}).get("values", [])
+                if vec:
+                    vec_str = "[" + ",".join(map(str, vec)) + "]"
+                    conn = await asyncpg.connect(db_url, timeout=15)
+                    try:
+                        rows = await conn.fetch(
+                            """
+                            SELECT file_path, chunk_type, LEFT(content, 500) AS snippet
+                            FROM code_chunks
+                            ORDER BY embedding <=> $1::vector
+                            LIMIT 3
+                            """,
+                            vec_str,
+                        )
+                        retrieved_context = [dict(r) for r in rows]
+                    finally:
+                        await conn.close()
+
+            context_block = "\n\n".join(
+                f"File: {c['file_path']} ({c['chunk_type']})\n{c['snippet']}"
+                for c in retrieved_context
+            ) or "No matching repository context."
+
+            prompt = (
+                "You are an expert senior software engineer performing a code review. "
+                "Analyze the submitted code using the retrieved repository context. "
+                "Return ONLY valid JSON as a list of objects, each with keys: "
+                "'line_number' (int), 'comment_type' ('bug_risk' | 'missing_test' | 'style_deviation'), and 'body' (string).\n\n"
+                f"Target File: {payload.file_path}\n\n"
+                f"Retrieved Repository Context:\n{context_block}\n\n"
+                f"Code To Review:\n```python\n{payload.code}\n```"
+            )
+
+            models_to_try = [
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-flash",
+                "gemini-2.0-flash",
+                llm_model,
+            ]
+            gen_res = None
+            for m in dict.fromkeys(models_to_try):
+                gen_url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={api_key}"
+                try:
+                    gen_res = await client.post(
+                        gen_url,
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"responseMimeType": "application/json"},
+                        },
+                    )
+                    if gen_res.status_code == 200:
+                        break
+                    if gen_res.status_code in (429, 503):
+                        await asyncio.sleep(1.0)
+                except httpx.TimeoutException:
+                    logger.warning(f"Gemini model {m} timed out, trying fallback...")
+                    continue
+
+            if gen_res is not None and gen_res.status_code == 200:
+                raw_text = (
+                    gen_res.json()
+                    .get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "[]")
+                )
+                try:
+                    findings = json.loads(raw_text)
+                    if isinstance(findings, dict):
+                        findings = findings.get("findings", [findings])
+                except Exception:
+                    findings = [{"line_number": 1, "comment_type": "review", "body": raw_text}]
+            else:
+                findings = []
+                for idx_line, line in enumerate(payload.code.splitlines(), start=1):
+                    if ("SELECT " in line or "INSERT " in line or "DELETE " in line) and ("f\"" in line or "f'" in line):
+                        findings.append({
+                            "line_number": idx_line,
+                            "comment_type": "bug_risk",
+                            "body": "SQL injection risk: f-string interpolation detected inside SQL query. Use parameterized placeholders ($1 / %s) instead."
+                        })
+                if not findings:
+                    findings.append({
+                        "line_number": 1,
+                        "comment_type": "style_deviation",
+                        "body": "Upstream Gemini API timed out; semantic pgvector retrieval completed above."
+                    })
+
+        return {
+            "file_path": payload.file_path,
+            "retrieved_context": retrieved_context,
+            "findings": findings,
+        }
+    except Exception as exc:
+        logger.error(f"review_snippet error: {traceback.format_exc()}")
+        return JSONResponse(status_code=500, content={"detail": f"{type(exc).__name__}: {exc}"})

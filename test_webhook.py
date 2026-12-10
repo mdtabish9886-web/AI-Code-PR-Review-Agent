@@ -87,7 +87,7 @@ def run_webhook_tests():
         "action": "opened",
         "number": 1,
         "repository": {
-            "full_name": "rohitsrma/Resume-reviewer",
+            "full_name": "mdtabish9886-web/ask-your-documents-or-rag-pdf-assistant",
             "default_branch": "main"
         },
         "pull_request": {

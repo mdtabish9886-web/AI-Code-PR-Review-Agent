@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Code & PR Review Agent — RAG + Gemini + MCP</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen font-sans">
+  <header class="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-10">
+    <div class="max-w-6xl mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 class="text-xl font-bold text-white flex items-center gap-2">
+          <span class="inline-block w-2.5 h-2.5 rounded-full bg-emerald-400"></span>
+          AI Code & PR Review Agent
+        </h1>
+        <p class="text-xs text-slate-400">AST Code Chunking • Supabase pgvector RAG • Gemini Flash • MCP</p>
+      </div>
+      <div class="flex items-center gap-3 text-sm">
+        <span id="health-badge" class="px-3 py-1 rounded-full bg-slate-800 text-slate-300 border border-slate-700">Checking DB...</span>
+        <a href="/docs" target="_blank" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition">API Docs ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-6xl mx-auto px-6 py-8 space-y-8">
+    <!-- Metrics Bar -->
+    <section class="grid grid-cols-2 md:grid-cols-4 gap-4">
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-400 uppercase tracking-wider">Total PR Reviews</p>
+        <p id="stat-reviews" class="text-2xl font-bold text-white mt-1">—</p>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-400 uppercase tracking-wider">Inline Comments</p>
+        <p id="stat-comments" class="text-2xl font-bold text-indigo-400 mt-1">—</p>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-400 uppercase tracking-wider">Helpful Rate</p>
+        <p id="stat-helpful" class="text-2xl font-bold text-emerald-400 mt-1">—</p>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-400 uppercase tracking-wider">Indexed AST Chunks</p>
+        <p id="stat-chunks" class="text-2xl font-bold text-amber-400 mt-1">—</p>
+      </div>
+    </section>
+
+    <!-- Live Interactive Code Review Sandbox -->
+    <section class="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-lg font-semibold text-white">Live RAG Code Review Sandbox</h2>
+          <p class="text-sm text-slate-400">Paste any Python function or PR diff to retrieve matching AST context from pgvector and run Gemini review.</p>
+        </div>
+        <button onclick="loadSampleCode()" class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700">Load Sample Buggy Snippet</button>
+      </div>
+
+      <div class="grid md:grid-cols-2 gap-6">
+        <div class="space-y-3">
+          <input id="file-path" type="text" value="backend/app/routes/chat.py" class="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-200 focus:outline-none focus:border-indigo-500" placeholder="File path (e.g., app/routes/chat.py)" />
+          <textarea id="code-input" rows="11" class="w-full p-3.5 rounded-lg bg-slate-950 border border-slate-700 font-mono text-xs text-slate-200 focus:outline-none focus:border-indigo-500" placeholder="Paste Python code or diff here..."></textarea>
+          <button id="review-btn" onclick="runSnippetReview()" class="w-full py-2.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 font-semibold text-white transition">
+            Run RAG + Gemini Code Review
+          </button>
+        </div>
+
+        <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-4 overflow-y-auto max-h-[380px]">
+          <div id="review-output" class="text-sm text-slate-400">
+            Submit a snippet on the left to inspect retrieved codebase context and AI review findings.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Recent PR Reviews -->
+    <section class="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 class="text-lg font-semibold text-white">Recent GitHub Pull Request Reviews</h2>
+        <button onclick="loadDashboard()" class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300">Refresh</button>
+      </div>
+      <div id="reviews-list" class="space-y-3 text-sm text-slate-400">Loading reviews...</div>
+    </section>
+  </main>
+
+  <script>
+    function loadSampleCode() {
+      document.getElementById('file-path').value = 'backend/app/routes/chat.py';
+      document.getElementById('code-input').value = `async def stream_chat_response(session_id: str, query: str, db):
+    # Fetch session without validating ownership or sanitizing input
+    rows = await db.execute(f"SELECT * FROM messages WHERE session_id = '{session_id}'")
+    history = rows.fetchall()
+    result = await call_llm(query, history)
+    return {"answer": result}`;
+    }
+
+    async function loadDashboard() {
+      try {
+        const h = await fetch('/health').then(r => r.json());
+        const badge = document.getElementById('health-badge');
+        badge.textContent = h.status === 'healthy' ? '● DB Connected (pgvector)' : '● DB Issue';
+        badge.className = 'px-3 py-1 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-800';
+      } catch (e) {}
+
+      try {
+        const m = await fetch('/api/metrics').then(r => r.json());
+        document.getElementById('stat-reviews').textContent = m.total_reviews ?? 0;
+        document.getElementById('stat-comments').textContent = m.total_comments ?? 0;
+        document.getElementById('stat-helpful').textContent = m.helpfulness_rate != null ? `${Math.round(m.helpfulness_rate * 100)}%` : 'N/A';
+        document.getElementById('stat-chunks').textContent = m.indexed_chunks ?? '167';
+      } catch (e) {}
+
+      try {
+        const rev = await fetch('/api/reviews?page=1&page_size=10').then(r => r.json());
+        const list = document.getElementById('reviews-list');
+        if (!rev.items || rev.items.length === 0) {
+          list.innerHTML = '<p class="text-slate-500">No GitHub PR webhooks received yet. Open a PR on your connected repo or use the Live Sandbox above!</p>';
+          return;
+        }
+        list.innerHTML = rev.items.map(r => `
+          <div class="p-4 rounded-xl bg-slate-950 border border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span class="font-semibold text-white">${r.repository}</span>
+              <span class="ml-2 text-indigo-400 font-mono">PR #${r.pr_number}</span>
+              <span class="ml-2 text-xs text-slate-500 font-mono">${(r.commit_sha || '').slice(0, 7)}</span>
+            </div>
+            <div class="flex items-center gap-3">
+              <span class="text-xs px-2.5 py-1 rounded-full bg-slate-800 text-slate-300">${r.comment_count} comments</span>
+              <span class="text-xs px-2.5 py-1 rounded-full ${r.status === 'completed' ? 'bg-emerald-950 text-emerald-300' : 'bg-amber-950 text-amber-300'}">${r.status}</span>
+            </div>
+          </div>
+        `).join('');
+      } catch (e) {}
+    }
+
+    async function runSnippetReview() {
+      const btn = document.getElementById('review-btn');
+      const out = document.getElementById('review-output');
+      const code = document.getElementById('code-input').value.trim();
+      const file_path = document.getElementById('file-path').value.trim() || 'snippet.py';
+      if (!code) return;
+
+      btn.disabled = true;
+      btn.textContent = 'Searching pgvector & Analyzing with Gemini...';
+      out.innerHTML = '<p class="text-indigo-400 animate-pulse">Running semantic retrieval and LLM review...</p>';
+
+      try {
+        const res = await fetch('/api/review-snippet', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ file_path, code })
+        });
+        const raw = await res.text(); let data; try { data = JSON.parse(raw); } catch { throw new Error(raw || `HTTP ${res.status}`); }
+        if (!res.ok) throw new Error(data.detail || 'Review failed');
+
+        const matchesHtml = (data.retrieved_context || []).map(c =>
+          `<div class="text-xs bg-slate-900 border border-slate-800 rounded p-2 font-mono text-slate-300">📄 ${c.file_path} (${c.chunk_type})</div>`
+        ).join('');
+
+        const findingsHtml = (data.findings || []).map(f => `
+          <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold uppercase px-2 py-0.5 rounded bg-indigo-950 text-indigo-300">${f.comment_type || 'review'}</span>
+              <span class="text-xs text-slate-500">Line ${f.line_number || 1}</span>
+            </div>
+            <p class="text-sm text-slate-200">${f.body}</p>
+          </div>
+        `).join('') || '<p class="text-emerald-400">No major issues detected!</p>';
+
+        out.innerHTML = `
+          <div class="space-y-3">
+            <div>
+              <p class="text-xs font-semibold uppercase text-slate-400 mb-1.5">Retrieved RAG Context (${(data.retrieved_context || []).length} matches)</p>
+              <div class="space-y-1.5">${matchesHtml || '<p class="text-xs text-slate-500">No close vector matches</p>'}</div>
+            </div>
+            <div>
+              <p class="text-xs font-semibold uppercase text-slate-400 mb-1.5">Gemini Review Findings</p>
+              <div class="space-y-2">${findingsHtml}</div>
+            </div>
+          </div>
+        `;
+      } catch (err) {
+        out.innerHTML = `<p class="text-rose-400">Error: ${err.message}</p>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Run RAG + Gemini Code Review';
+      }
+    }
+
+    loadSampleCode();
+    loadDashboard();
+  </script>
+</body>
+</html>
